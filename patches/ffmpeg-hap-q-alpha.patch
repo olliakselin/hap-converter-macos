@@ -1,0 +1,404 @@
+Adds Hap Q Alpha (HapM) encoding to FFmpeg's HAP encoder.
+
+This patch modifies FFmpeg source files and is licensed like FFmpeg itself,
+under the GNU Lesser General Public License 2.1 or later, not under this
+repository's MIT License. Applied by scripts/build_ffmpeg.sh to FFmpeg 9.1.
+
+diff -ru a/libavcodec/hapenc.c b/libavcodec/hapenc.c
+--- a/libavcodec/hapenc.c	2026-08-04 01:14:47
++++ b/libavcodec/hapenc.c	2026-12-02 15:58:04
+@@ -3,6 +3,8 @@
+  * Copyright (C) 2015 Vittorio Giovara <vittorio.giovara@gmail.com>
+  * Copyright (C) 2015 Tom Butterworth <bangnoise@gmail.com>
+  *
++ * Modified 2026 for HAP Converter: adds Hap Q Alpha (HapM) encoding.
++ *
+  * This file is part of FFmpeg.
+  *
+  * FFmpeg is free software; you can redistribute it and/or
+@@ -24,7 +26,7 @@
+  * @file
+  * Hap encoder
+  *
+- * Fourcc: Hap1, Hap5, HapY
++ * Fourcc: Hap1, Hap5, HapY, HapM
+  *
+  * https://github.com/Vidvox/hap/blob/master/documentation/HapVideoDRAFT.md
+  */
+@@ -46,6 +48,14 @@
+ 
+ #define HAP_MAX_CHUNKS 64
+ 
++/* Hap Q Alpha is a Multiple Images section holding a Scaled YCoCg DXT5
++ * texture followed by an RGTC1 alpha texture. It has no texture format code
++ * of its own, so the section type doubles as its option value. */
++#define HAP_ST_MULTIPLE_IMAGES   0x0D
++#define HAP_FMT_YCOCGDXT5_RGTC1  HAP_ST_MULTIPLE_IMAGES
++
++#define HAP_MAX_SHORT_SECTION    0xFFFFFF
++
+ enum HapHeaderLength {
+     /* Short header: four bytes with a 24 bit size value */
+     HAP_HDR_SHORT = 4,
+@@ -53,6 +63,57 @@
+     HAP_HDR_LONG = 8,
+ };
+ 
++static int hap_texture_count(const HapContext *ctx)
++{
++    return ctx->opt_tex_fmt == HAP_FMT_YCOCGDXT5_RGTC1 ? 2 : 1;
++}
++
++/* Texture format code written in the section header of texture t. */
++static int hap_section_format(const HapContext *ctx, int t)
++{
++    if (ctx->opt_tex_fmt == HAP_FMT_YCOCGDXT5_RGTC1)
++        return t == 0 ? HAP_FMT_YCOCGDXT5 : HAP_FMT_RGTC1;
++    return ctx->opt_tex_fmt;
++}
++
++/* Point the texture compressor and size fields at texture t. */
++static void hap_select_texture(AVCodecContext *avctx, int t)
++{
++    HapContext *ctx = avctx->priv_data;
++    TextureDSPEncContext dxtc;
++
++    ff_texturedspenc_init(&dxtc);
++
++    switch (hap_section_format(ctx, t)) {
++    case HAP_FMT_RGBDXT1:
++        ctx->enc.tex_ratio = 8;
++        ctx->enc.tex_funct = dxtc.dxt1_block;
++        break;
++    case HAP_FMT_RGBADXT5:
++        ctx->enc.tex_ratio = 16;
++        ctx->enc.tex_funct = dxtc.dxt5_block;
++        break;
++    case HAP_FMT_YCOCGDXT5:
++        ctx->enc.tex_ratio = 16;
++        ctx->enc.tex_funct = dxtc.dxt5ys_block;
++        break;
++    case HAP_FMT_RGTC1:
++        ctx->enc.tex_ratio = 8;
++        ctx->enc.tex_funct = dxtc.rgtc1u_alpha_block;
++        break;
++    }
++
++    /* Texture compression ratio is constant, so can we computer
++     * beforehand the final size of the uncompressed buffer. */
++    ctx->tex_size = avctx->width  / TEXTURE_BLOCK_W *
++                    avctx->height / TEXTURE_BLOCK_H * ctx->enc.tex_ratio;
++
++    if (ctx->opt_compressor == HAP_COMP_SNAPPY)
++        ctx->max_snappy = snappy_max_compressed_length(ctx->tex_size / ctx->chunk_count);
++    else
++        ctx->max_snappy = ctx->tex_size;
++}
++
+ static int compress_texture(AVCodecContext *avctx, uint8_t *out, int out_length, const AVFrame *f)
+ {
+     HapContext *ctx = avctx->priv_data;
+@@ -145,10 +206,10 @@
+     return (5 * ctx->chunk_count) + 8;
+ }
+ 
+-static int hap_header_length(HapContext *ctx)
++static int hap_header_length(HapContext *ctx, enum HapHeaderLength header_length)
+ {
+-    /* Top section header (long version) */
+-    int length = HAP_HDR_LONG;
++    /* Texture section header */
++    int length = header_length;
+ 
+     if (ctx->chunk_count > 1) {
+         /* Decode Instructions header (short) + Decode Instructions Container */
+@@ -158,7 +219,8 @@
+     return length;
+ }
+ 
+-static void hap_write_frame_header(HapContext *ctx, uint8_t *dst, int frame_length)
++static void hap_write_frame_header(HapContext *ctx, uint8_t *dst, int frame_length,
++                                   enum HapHeaderLength header_length, int tex_fmt)
+ {
+     PutByteContext pbc;
+     int i;
+@@ -166,12 +228,12 @@
+     bytestream2_init_writer(&pbc, dst, frame_length);
+     if (ctx->chunk_count == 1) {
+         /* Write a simple header */
+-        hap_write_section_header(&pbc, HAP_HDR_LONG, frame_length - 8,
+-                                 ctx->chunks[0].compressor | ctx->opt_tex_fmt);
++        hap_write_section_header(&pbc, header_length, frame_length - header_length,
++                                 ctx->chunks[0].compressor | tex_fmt);
+     } else {
+         /* Write a complex header with Decode Instructions Container */
+-        hap_write_section_header(&pbc, HAP_HDR_LONG, frame_length - 8,
+-                                 HAP_COMP_COMPLEX | ctx->opt_tex_fmt);
++        hap_write_section_header(&pbc, header_length, frame_length - header_length,
++                                 HAP_COMP_COMPLEX | tex_fmt);
+         hap_write_section_header(&pbc, HAP_HDR_SHORT, hap_decode_instructions_length(ctx),
+                                  HAP_ST_DECODE_INSTRUCTIONS);
+         hap_write_section_header(&pbc, HAP_HDR_SHORT, ctx->chunk_count,
+@@ -194,39 +256,78 @@
+                       const AVFrame *frame, int *got_packet)
+ {
+     HapContext *ctx = avctx->priv_data;
+-    int header_length = hap_header_length(ctx);
+-    int final_data_size, ret;
+-    int pktsize = FFMAX(ctx->tex_size, ctx->max_snappy * ctx->chunk_count) + header_length;
++    int texture_count = hap_texture_count(ctx);
++    enum HapHeaderLength header_length[2], outer_header_length = 0;
++    int64_t pktsize = 0, max_frame_size = 0;
++    int offset, t, ret;
+ 
+-    /* Allocate maximum size packet, shrink later. */
++    /* Single textures keep the long header they have always used. Inside a
++     * Multiple Images section, use short headers whenever the size fits, as
++     * the reference encoder does (and as libavcodec's decoder expects). */
++    for (t = 0; t < texture_count; t++) {
++        int64_t max_section;
++
++        hap_select_texture(avctx, t);
++        max_section = (int64_t)hap_header_length(ctx, HAP_HDR_SHORT) - HAP_HDR_SHORT + ctx->tex_size;
++        header_length[t] = (texture_count == 1 || max_section > HAP_MAX_SHORT_SECTION)
++                           ? HAP_HDR_LONG : HAP_HDR_SHORT;
++        max_frame_size += hap_header_length(ctx, header_length[t]) + ctx->tex_size;
++        /* Allocate maximum size packet, shrink later. */
++        pktsize += hap_header_length(ctx, header_length[t]) +
++                   FFMAX(ctx->tex_size, ctx->max_snappy * ctx->chunk_count);
++    }
++    if (texture_count > 1) {
++        outer_header_length = max_frame_size > HAP_MAX_SHORT_SECTION ? HAP_HDR_LONG : HAP_HDR_SHORT;
++        pktsize += outer_header_length;
++    }
++
+     ret = ff_alloc_packet(avctx, pkt, pktsize);
+     if (ret < 0)
+         return ret;
+ 
+-    if (ctx->opt_compressor == HAP_COMP_NONE) {
+-        /* DXTC compression directly to the packet buffer. */
+-        ret = compress_texture(avctx, pkt->data + header_length, pkt->size - header_length, frame);
+-        if (ret < 0)
+-            return ret;
++    offset = outer_header_length;
++    for (t = 0; t < texture_count; t++) {
++        int header_size, final_data_size;
+ 
+-        ctx->chunks[0].compressor = HAP_COMP_NONE;
+-        final_data_size = ctx->tex_size;
+-    } else {
+-        /* DXTC compression. */
+-        ret = compress_texture(avctx, ctx->tex_buf, ctx->tex_size, frame);
+-        if (ret < 0)
+-            return ret;
++        hap_select_texture(avctx, t);
++        header_size = hap_header_length(ctx, header_length[t]);
+ 
+-        /* Compress (using Snappy) the frame */
+-        final_data_size = hap_compress_frame(avctx, pkt->data + header_length);
+-        if (final_data_size < 0)
+-            return final_data_size;
++        if (ctx->opt_compressor == HAP_COMP_NONE) {
++            /* DXTC compression directly to the packet buffer. */
++            ret = compress_texture(avctx, pkt->data + offset + header_size,
++                                   pkt->size - offset - header_size, frame);
++            if (ret < 0)
++                return ret;
++
++            ctx->chunks[0].compressor = HAP_COMP_NONE;
++            final_data_size = ctx->tex_size;
++        } else {
++            /* DXTC compression. */
++            ret = compress_texture(avctx, ctx->tex_buf, ctx->tex_size, frame);
++            if (ret < 0)
++                return ret;
++
++            /* Compress (using Snappy) the frame */
++            final_data_size = hap_compress_frame(avctx, pkt->data + offset + header_size);
++            if (final_data_size < 0)
++                return final_data_size;
++        }
++
++        /* Write the texture header in front of its data. */
++        hap_write_frame_header(ctx, pkt->data + offset, final_data_size + header_size,
++                               header_length[t], hap_section_format(ctx, t));
++        offset += final_data_size + header_size;
+     }
+ 
+-    /* Write header at the start. */
+-    hap_write_frame_header(ctx, pkt->data, final_data_size + header_length);
++    if (texture_count > 1) {
++        PutByteContext pbc;
+ 
+-    av_shrink_packet(pkt, final_data_size + header_length);
++        bytestream2_init_writer(&pbc, pkt->data, outer_header_length);
++        hap_write_section_header(&pbc, outer_header_length, offset - outer_header_length,
++                                 HAP_ST_MULTIPLE_IMAGES);
++    }
++
++    av_shrink_packet(pkt, offset);
+     *got_packet = 1;
+     return 0;
+ }
+@@ -234,8 +335,7 @@
+ static av_cold int hap_init(AVCodecContext *avctx)
+ {
+     HapContext *ctx = avctx->priv_data;
+-    TextureDSPEncContext dxtc;
+-    int corrected_chunk_count;
++    int corrected_chunk_count, block_count;
+     int ret = av_image_check_size(avctx->width, avctx->height, 0, avctx);
+ 
+     if (ret < 0) {
+@@ -250,27 +350,23 @@
+         return AVERROR_INVALIDDATA;
+     }
+ 
+-    ff_texturedspenc_init(&dxtc);
+-
+     switch (ctx->opt_tex_fmt) {
+     case HAP_FMT_RGBDXT1:
+-        ctx->enc.tex_ratio = 8;
+         avctx->codec_tag = MKTAG('H', 'a', 'p', '1');
+         avctx->bits_per_coded_sample = 24;
+-        ctx->enc.tex_funct = dxtc.dxt1_block;
+         break;
+     case HAP_FMT_RGBADXT5:
+-        ctx->enc.tex_ratio = 16;
+         avctx->codec_tag = MKTAG('H', 'a', 'p', '5');
+         avctx->bits_per_coded_sample = 32;
+-        ctx->enc.tex_funct = dxtc.dxt5_block;
+         break;
+     case HAP_FMT_YCOCGDXT5:
+-        ctx->enc.tex_ratio = 16;
+         avctx->codec_tag = MKTAG('H', 'a', 'p', 'Y');
+         avctx->bits_per_coded_sample = 24;
+-        ctx->enc.tex_funct = dxtc.dxt5ys_block;
+         break;
++    case HAP_FMT_YCOCGDXT5_RGTC1:
++        avctx->codec_tag = MKTAG('H', 'a', 'p', 'M');
++        avctx->bits_per_coded_sample = 32;
++        break;
+     default:
+         av_log(avctx, AV_LOG_ERROR, "Invalid format %02X\n", ctx->opt_tex_fmt);
+         return AVERROR_INVALIDDATA;
+@@ -278,31 +374,20 @@
+     ctx->enc.raw_ratio = 16;
+     ctx->enc.slice_count = av_clip(avctx->thread_count, 1, avctx->height / TEXTURE_BLOCK_H);
+ 
+-    /* Texture compression ratio is constant, so can we computer
+-     * beforehand the final size of the uncompressed buffer. */
+-    ctx->tex_size   = avctx->width  / TEXTURE_BLOCK_W *
+-                      avctx->height / TEXTURE_BLOCK_H * ctx->enc.tex_ratio;
++    block_count = avctx->width  / TEXTURE_BLOCK_W *
++                  avctx->height / TEXTURE_BLOCK_H;
+ 
+     switch (ctx->opt_compressor) {
+     case HAP_COMP_NONE:
+         /* No benefit chunking uncompressed data */
+         corrected_chunk_count = 1;
+-
+-        ctx->max_snappy = ctx->tex_size;
+-        ctx->tex_buf = NULL;
+         break;
+     case HAP_COMP_SNAPPY:
+         /* Round the chunk count to divide evenly on DXT block edges */
+         corrected_chunk_count = av_clip(ctx->opt_chunk_count, 1, HAP_MAX_CHUNKS);
+-        while ((ctx->tex_size / ctx->enc.tex_ratio) % corrected_chunk_count != 0) {
++        while (block_count % corrected_chunk_count != 0) {
+             corrected_chunk_count--;
+         }
+-
+-        ctx->max_snappy = snappy_max_compressed_length(ctx->tex_size / corrected_chunk_count);
+-        ctx->tex_buf = av_malloc(ctx->tex_size);
+-        if (!ctx->tex_buf) {
+-            return AVERROR(ENOMEM);
+-        }
+         break;
+     default:
+         av_log(avctx, AV_LOG_ERROR, "Invalid compressor %02X\n", ctx->opt_compressor);
+@@ -316,6 +401,15 @@
+     if (ret != 0)
+         return ret;
+ 
++    /* The first texture is always the largest one. */
++    hap_select_texture(avctx, 0);
++    if (ctx->opt_compressor == HAP_COMP_SNAPPY) {
++        ctx->tex_buf = av_malloc(ctx->tex_size);
++        if (!ctx->tex_buf) {
++            return AVERROR(ENOMEM);
++        }
++    }
++
+     return 0;
+ }
+ 
+@@ -335,6 +429,7 @@
+         { "hap",       "Hap 1 (DXT1 textures)", 0, AV_OPT_TYPE_CONST, { .i64 = HAP_FMT_RGBDXT1   }, 0, 0, FLAGS, .unit = "format" },
+         { "hap_alpha", "Hap Alpha (DXT5 textures)", 0, AV_OPT_TYPE_CONST, { .i64 = HAP_FMT_RGBADXT5  }, 0, 0, FLAGS, .unit = "format" },
+         { "hap_q",     "Hap Q (DXT5-YCoCg textures)", 0, AV_OPT_TYPE_CONST, { .i64 = HAP_FMT_YCOCGDXT5 }, 0, 0, FLAGS, .unit = "format" },
++        { "hap_q_alpha", "Hap Q Alpha (DXT5-YCoCg + RGTC1 alpha textures)", 0, AV_OPT_TYPE_CONST, { .i64 = HAP_FMT_YCOCGDXT5_RGTC1 }, 0, 0, FLAGS, .unit = "format" },
+     { "chunks", "chunk count", OFFSET(opt_chunk_count), AV_OPT_TYPE_INT, {.i64 = 1 }, 1, HAP_MAX_CHUNKS, FLAGS, },
+     { "compressor", "second-stage compressor", OFFSET(opt_compressor), AV_OPT_TYPE_INT, { .i64 = HAP_COMP_SNAPPY }, HAP_COMP_NONE, HAP_COMP_SNAPPY, FLAGS, .unit = "compressor" },
+         { "none",       "None", 0, AV_OPT_TYPE_CONST, { .i64 = HAP_COMP_NONE }, 0, 0, FLAGS, .unit = "compressor" },
+diff -ru a/libavcodec/texturedsp.h b/libavcodec/texturedsp.h
+--- a/libavcodec/texturedsp.h	2026-08-04 01:14:47
++++ b/libavcodec/texturedsp.h	2026-12-02 15:58:10
+@@ -1,6 +1,7 @@
+ /*
+  * Texture block module
+  * Copyright (C) 2015 Vittorio Giovara <vittorio.giovara@gmail.com>
++ * Modified 2026 for HAP Converter: adds an RGTC1 alpha block compressor.
+  *
+  * This file is part of FFmpeg.
+  *
+@@ -64,6 +65,7 @@
+     int (*dxt1_block)        (uint8_t *dst, ptrdiff_t stride, const uint8_t *block);
+     int (*dxt5_block)        (uint8_t *dst, ptrdiff_t stride, const uint8_t *block);
+     int (*dxt5ys_block)      (uint8_t *dst, ptrdiff_t stride, const uint8_t *block);
++    int (*rgtc1u_alpha_block)(uint8_t *dst, ptrdiff_t stride, const uint8_t *block);
+ } TextureDSPEncContext;
+ 
+ typedef struct TextureDSPThreadContext {
+diff -ru a/libavcodec/texturedspenc.c b/libavcodec/texturedspenc.c
+--- a/libavcodec/texturedspenc.c	2026-08-04 01:14:47
++++ b/libavcodec/texturedspenc.c	2026-12-02 15:58:10
+@@ -2,6 +2,7 @@
+  * Texture block compression
+  * Copyright (C) 2015 Vittorio Giovara <vittorio.giovara@gmail.com>
+  * Based on public domain code by Fabian Giesen, Sean Barrett and Yann Collet.
++ * Modified 2026 for HAP Converter: adds an RGTC1 alpha block compressor.
+  *
+  * This file is part of FFmpeg
+  *
+@@ -647,11 +648,29 @@
+     return 16;
+ }
+ 
++/**
++ * Compress the alpha channel of one block of RGBA pixels in an RGTC1 (BC4)
++ * texture and store the resulting bytes in 'dst'. An RGTC1 block has the
++ * same layout as the alpha half of a DXT5 block.
++ *
++ * @param dst    output buffer.
++ * @param stride scanline in bytes.
++ * @param block  block to compress.
++ * @return how much texture data has been written.
++ */
++static int rgtc1u_alpha_block(uint8_t *dst, ptrdiff_t stride, const uint8_t *block)
++{
++    compress_alpha(dst, stride, block);
++
++    return 8;
++}
++
+ av_cold void ff_texturedspenc_init(TextureDSPEncContext *c)
+ {
+     c->dxt1_block         = dxt1_block;
+     c->dxt5_block         = dxt5_block;
+     c->dxt5ys_block       = dxt5ys_block;
++    c->rgtc1u_alpha_block = rgtc1u_alpha_block;
+ }
+ 
+ #define TEXTUREDSP_FUNC_NAME ff_texturedsp_exec_compress_threads

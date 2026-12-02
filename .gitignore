@@ -1,0 +1,11 @@
+# Build output (recreated by scripts/build_app.sh)
+.build/
+build/
+dist/
+
+# Xcode / SwiftPM
+.swiftpm/
+xcuserdata/
+*.xcodeproj/
+
+.DS_Store
