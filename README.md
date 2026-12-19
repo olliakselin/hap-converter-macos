@@ -66,10 +66,46 @@ hapconvert -q hapq -a -o out/ footage/    # Hap Q Alpha, every video in a folder
 hapconvert --help
 ```
 
-Options are `-q hap|hapq`, `-a` for alpha, `-o DIR` for the output folder, `-j N` for files
-at once (default 4) and `--ffmpeg PATH`. Files are named and protected from overwriting as
-in the app. Progress goes to stderr, Ctrl-C removes unfinished files, and the exit status
-is 0 if everything converted, 1 if any file failed and 2 for bad arguments.
+| Option | Default | Purpose |
+|---|---|---|
+| `-q`, `--quality hap\|hapq` | `hap` | Hap (smallest files) or Hap Q (better quality) |
+| `-a`, `--alpha` | off | Keep transparency: Hap Alpha or Hap Q Alpha |
+| `-o`, `--output DIR` | next to each source | Save into `DIR`, created if needed |
+| `-j`, `--jobs N` | `4` | Files to convert at once |
+| `--ffmpeg PATH` | the bundled one | Use a different ffmpeg (it needs the `hap` encoder) |
+| `-h`, `--help`, `--version` | | Show help or the version |
+
+Inputs can be files and folders, mixed. Folders are searched recursively for video files.
+Unlike the app, the output goes next to each source unless you pass `-o`. Names and
+overwrite protection are the same as in the app: `clip_HAP.mov`, then `clip_HAP 2.mov`
+if that exists.
+
+Progress is written to stderr: a live status line in a terminal, and one `✓` or `✗` line
+per file when it's redirected, so stdout stays clean. Ctrl-C stops ffmpeg and removes
+unfinished files.
+
+| Exit status | Meaning |
+|---|---|
+| `0` | Every file converted |
+| `1` | At least one file failed, or no video files were found |
+| `2` | Bad arguments, a missing input, or ffmpeg not found |
+| `130` | Interrupted with Ctrl-C |
+
+Scripting examples:
+
+```bash
+# Hap Q Alpha for every video under ~/Footage, one file at a time
+hapconvert -q hapq -a -j 1 -o ~/Movies/hap ~/Footage
+
+# Stop a script if any conversion fails
+hapconvert -o out/ clips/ || { echo "some files failed" >&2; exit 1; }
+
+# Keep a log of what was written
+hapconvert -o out/ clips/ 2> convert.log
+```
+
+If `hapconvert` can't find ffmpeg, put it next to the tool, pass `--ffmpeg`, or set
+`HAP_CONVERTER_FFMPEG`.
 
 ### Formats
 
