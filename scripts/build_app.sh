@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
-# Builds dist/HAP Converter.app and dist/hap-converter-<version>.dmg.
+# Builds HAP Converter.app and dist/hap-converter-<version>.dmg.
+#
+# The app is assembled in build/app.noindex/. Spotlight skips folders ending in
+# .noindex, so searches (and launchers that use Spotlight) only find the copy
+# installed in Applications, not build output.
 #
 # Optional environment:
 #   VERSION         app version (default 1.0)
@@ -39,9 +43,9 @@ if [[ ! -f build/AppIcon.icns || scripts/make_icon.swift -nt build/AppIcon.icns 
 fi
 
 echo "==> Assembling bundle"
-APP="dist/$APP_NAME.app"
-rm -rf dist
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+APP="build/app.noindex/$APP_NAME.app"
+rm -rf build/app.noindex dist
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" dist
 cp "$BIN" "$APP/Contents/MacOS/$EXEC"
 cp "$FFMPEG" "$APP/Contents/MacOS/ffmpeg"
 cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
@@ -90,7 +94,7 @@ codesign --force --options runtime $TIMESTAMP --sign "$SIGN_ID" "$APP"
 codesign --verify --strict --deep "$APP"
 
 echo "==> Disk image"
-STAGE=build/dmg
+STAGE=build/dmg.noindex
 rm -rf "$STAGE"; mkdir -p "$STAGE"
 ditto "$APP" "$STAGE/$APP_NAME.app"
 ln -s /Applications "$STAGE/Applications"
@@ -113,6 +117,7 @@ EOF
 fi
 DMG="dist/hap-converter-$VERSION.dmg"
 hdiutil create -quiet -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+rm -rf "$STAGE"
 
 if [[ $SIGN_ID != "-" ]]; then
   codesign --sign "$SIGN_ID" --timestamp "$DMG"

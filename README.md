@@ -71,9 +71,12 @@ Requires Xcode 15 or later, or the Command Line Tools. Homebrew isn't needed.
 ./scripts/build_app.sh
 ```
 
-The app and a disk image are written to `dist/`. The first build downloads the FFmpeg
-and Snappy sources, checks them against known SHA-256 checksums and compiles them,
-which takes a few minutes. Later builds reuse the result.
+The disk image is written to `dist/` and the app to `build/app.noindex/`, a folder
+Spotlight skips, so searching for the app only finds the installed copy.
+
+The first build downloads the FFmpeg and Snappy sources, checks them against known
+SHA-256 checksums and compiles them, which takes a few minutes. Later builds reuse
+the result.
 
 The build can be configured with environment variables:
 
