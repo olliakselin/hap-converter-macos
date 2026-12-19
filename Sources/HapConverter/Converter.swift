@@ -141,10 +141,18 @@ final class Converter: ObservableObject {
 
     // MARK: - Adding and removing files
 
+    /// Scans folders off the main thread (they can be huge or on a network volume).
     func add(_ urls: [URL]) {
-        let pending = Set(jobs.filter { $0.state == .queued || $0.state == .converting }
+        Task.detached(priority: .userInitiated) {
+            let found = Self.expand(urls)
+            await MainActor.run { Converter.shared.append(found) }
+        }
+    }
+
+    private func append(_ urls: [URL]) {
+        var known = Set(jobs.filter { $0.state == .queued || $0.state == .converting }
             .map { $0.source.standardizedFileURL.path })
-        for url in expand(urls) where !pending.contains(url.standardizedFileURL.path) {
+        for url in urls where known.insert(url.standardizedFileURL.path).inserted {
             jobs.append(Job(source: url))
         }
         pump()
@@ -253,11 +261,12 @@ final class Converter: ObservableObject {
             executable: ffmpeg,
             arguments: Self.arguments(source: jobs[i].source, destination: destination, format: format)
         )
+        let token = ObjectIdentifier(run)
         run.onProgress = { [weak self] fraction in
-            self?.update(id) { $0.progress = fraction }
+            self?.setProgress(id, fraction)
         }
         run.onExit = { [weak self] status, log in
-            self?.finished(id, destination: destination, status: status, log: log)
+            self?.finished(id, run: token, destination: destination, status: status, log: log)
         }
         runs[id] = run
         do {
@@ -270,9 +279,24 @@ final class Converter: ObservableObject {
         }
     }
 
-    private func finished(_ id: UUID, destination: URL, status: Int32, log: String) {
-        runs[id] = nil
+    /// Only publishes when the whole percent changes: ffmpeg reports twice a second
+    /// per file, and every publish redraws the table.
+    private func setProgress(_ id: UUID, _ fraction: Double?) {
+        guard let i = jobs.firstIndex(where: { $0.id == id }), jobs[i].state == .converting else { return }
+        if let old = jobs[i].progress, let new = fraction, Int(old * 100) == Int(new * 100) { return }
+        if jobs[i].progress == nil, fraction == nil { return }
+        jobs[i].progress = fraction
+    }
+
+    private func finished(_ id: UUID, run: ObjectIdentifier, destination: URL, status: Int32, log: String) {
         reservedOutputs.remove(destination.path)
+        guard runs[id].map(ObjectIdentifier.init) == run else {
+            // A stopped run that was still exiting when the file was started again.
+            try? FileManager.default.removeItem(at: destination)
+            pump()
+            return
+        }
+        runs[id] = nil
         guard let i = jobs.firstIndex(where: { $0.id == id }) else {
             // Removed from the list while converting.
             try? FileManager.default.removeItem(at: destination)
@@ -374,13 +398,13 @@ final class Converter: ObservableObject {
 
     // MARK: - Files
 
-    private static let videoExtensions: Set<String> = [
+    private nonisolated static let videoExtensions: Set<String> = [
         "mov", "mp4", "m4v", "mkv", "webm", "avi", "mxf", "mpg", "mpeg", "m2v", "ts", "mts",
         "m2ts", "wmv", "flv", "ogv", "3gp", "dv", "gif", "vob", "y4m",
     ]
 
     /// Folders are searched recursively for video files; files are taken as-is.
-    private func expand(_ urls: [URL]) -> [URL] {
+    private nonisolated static func expand(_ urls: [URL]) -> [URL] {
         var result: [URL] = []
         for url in urls {
             var isDirectory: ObjCBool = false
@@ -397,7 +421,7 @@ final class Converter: ObservableObject {
         return result
     }
 
-    private static func isVideo(_ url: URL) -> Bool {
+    private nonisolated static func isVideo(_ url: URL) -> Bool {
         guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentTypeKey]),
               values.isRegularFile == true else { return false }
         if videoExtensions.contains(url.pathExtension.lowercased()) { return true }
