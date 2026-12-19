@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds HAP Converter.app and dist/hap-converter-<version>.dmg.
+# Builds HAP Converter.app, dist/hap-converter-<version>.dmg and the command-line
+# tool archive dist/hapconvert-<version>-macos-arm64.tar.gz.
 #
 # The app is assembled in build/app.noindex/. Spotlight skips folders ending in
 # .noindex, so searches (and launchers that use Spotlight) only find the copy
@@ -31,9 +32,12 @@ if [[ ! -x $FFMPEG || -n "$(find scripts/build_ffmpeg.sh patches -newer "$FFMPEG
   ./scripts/build_ffmpeg.sh
 fi
 
-echo "==> Compiling app"
+echo "==> Compiling app and command-line tool"
+printf '// Rewritten from VERSION by scripts/build_app.sh.\nlet version = "%s"\n' "$VERSION" > Sources/hapconvert/Version.swift
 swift build -c release --arch arm64
-BIN="$(swift build -c release --arch arm64 --show-bin-path)/$EXEC"
+BINDIR="$(swift build -c release --arch arm64 --show-bin-path)"
+BIN="$BINDIR/$EXEC"
+CLI="$BINDIR/hapconvert"
 
 echo "==> Icon"
 if [[ ! -f build/AppIcon.icns || scripts/make_icon.swift -nt build/AppIcon.icns ]]; then
@@ -48,6 +52,7 @@ rm -rf build/app.noindex dist
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" dist
 cp "$BIN" "$APP/Contents/MacOS/$EXEC"
 cp "$FFMPEG" "$APP/Contents/MacOS/ffmpeg"
+cp "$CLI" "$APP/Contents/MacOS/hapconvert"
 cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp -R build/ffmpeg/licenses "$APP/Contents/Resources/Licenses"
 cp LICENSE "$APP/Contents/Resources/Licenses/HAP-Converter-LICENSE.txt"
@@ -90,8 +95,18 @@ echo "==> Signing (${SIGN_ID})"
 TIMESTAMP=--timestamp
 [[ $SIGN_ID == "-" ]] && TIMESTAMP=--timestamp=none
 codesign --force --options runtime $TIMESTAMP --sign "$SIGN_ID" "$APP/Contents/MacOS/ffmpeg"
+codesign --force --options runtime $TIMESTAMP --sign "$SIGN_ID" "$APP/Contents/MacOS/hapconvert"
 codesign --force --options runtime $TIMESTAMP --sign "$SIGN_ID" "$APP"
 codesign --verify --strict --deep "$APP"
+
+echo "==> Command-line archive"
+CLI_DIR="build/cli.noindex/hapconvert-$VERSION"
+rm -rf build/cli.noindex; mkdir -p "$CLI_DIR"
+cp "$APP/Contents/MacOS/hapconvert" "$APP/Contents/MacOS/ffmpeg" "$CLI_DIR/"
+cp -R "$APP/Contents/Resources/Licenses" "$CLI_DIR/Licenses"
+CLI_TAR="dist/hapconvert-$VERSION-macos-arm64.tar.gz"
+tar -C build/cli.noindex -czf "$CLI_TAR" "hapconvert-$VERSION"
+rm -rf build/cli.noindex
 
 echo "==> Disk image"
 STAGE=build/dmg.noindex
@@ -129,4 +144,4 @@ if [[ $SIGN_ID != "-" ]]; then
 fi
 
 echo "==> Done"
-du -sh "$APP" "$DMG"
+du -sh "$APP" "$DMG" "$CLI_TAR"

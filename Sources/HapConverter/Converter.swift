@@ -1,65 +1,6 @@
 import AppKit
 import Foundation
-import UniformTypeIdentifiers
-
-/// The two HAP quality levels; each comes with or without alpha.
-enum HapQuality: String, CaseIterable, Identifiable {
-    case hap
-    case hapQ = "hap_q"
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .hap: "Hap"
-        case .hapQ: "Hap Q"
-        }
-    }
-}
-
-/// The ffmpeg `-format` value written to the file.
-enum HapFormat: String {
-    case hap = "hap"
-    case hapAlpha = "hap_alpha"
-    case hapQ = "hap_q"
-    case hapQAlpha = "hap_q_alpha" // needs patches/ffmpeg-hap-q-alpha.patch
-
-    init(quality: HapQuality, alpha: Bool) {
-        switch (quality, alpha) {
-        case (.hap, false): self = .hap
-        case (.hap, true): self = .hapAlpha
-        case (.hapQ, false): self = .hapQ
-        case (.hapQ, true): self = .hapQAlpha
-        }
-    }
-
-    var title: String {
-        switch self {
-        case .hap: "Hap"
-        case .hapAlpha: "Hap Alpha"
-        case .hapQ: "Hap Q"
-        case .hapQAlpha: "Hap Q Alpha"
-        }
-    }
-
-    var fileSuffix: String {
-        switch self {
-        case .hap: "_HAP"
-        case .hapAlpha: "_HAPA"
-        case .hapQ: "_HAPQ"
-        case .hapQAlpha: "_HAPQA"
-        }
-    }
-
-    var summary: String {
-        switch self {
-        case .hap: "Smallest files."
-        case .hapAlpha: "Keeps transparency. Files about 1.5–2× Hap."
-        case .hapQ: "Better image quality. Files about 2× Hap."
-        case .hapQAlpha: "Better image quality, keeps transparency. Files about 2.5× Hap."
-        }
-    }
-}
+import HapCore
 
 struct Job: Identifiable {
     enum State { case queued, converting, done, failed, stopped }
@@ -120,7 +61,7 @@ final class Converter: ObservableObject {
             outputFolder = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("HAP Converter", isDirectory: true)
         }
-        ffmpegURL = Self.locateFFmpeg()
+        ffmpegURL = FFmpeg.locate()
     }
 
     // MARK: - Status
@@ -144,7 +85,7 @@ final class Converter: ObservableObject {
     /// Scans folders off the main thread (they can be huge or on a network volume).
     func add(_ urls: [URL]) {
         Task.detached(priority: .userInitiated) {
-            let found = Self.expand(urls)
+            let found = VideoFiles.expand(urls)
             await MainActor.run { Converter.shared.append(found) }
         }
     }
@@ -259,7 +200,7 @@ final class Converter: ObservableObject {
 
         let run = FFmpegRun(
             executable: ffmpeg,
-            arguments: Self.arguments(source: jobs[i].source, destination: destination, format: format)
+            arguments: FFmpeg.arguments(source: jobs[i].source, destination: destination, format: format)
         )
         let token = ObjectIdentifier(run)
         run.onProgress = { [weak self] fraction in
@@ -311,7 +252,7 @@ final class Converter: ObservableObject {
             jobs[i].progress = 1
         } else {
             jobs[i].state = .failed
-            jobs[i].error = Self.summarizeError(log)
+            jobs[i].error = FFmpeg.summarizeError(log)
             try? FileManager.default.removeItem(at: destination)
         }
         pump()
@@ -351,93 +292,9 @@ final class Converter: ObservableObject {
 
     // MARK: - ffmpeg
 
-    static func arguments(source: URL, destination: URL, format: HapFormat) -> [String] {
-        [
-            "-hide_banner", "-nostdin", "-nostats",
-            "-progress", "pipe:1",
-            "-threads", "0",
-            "-i", "file:" + source.path,
-            // First real video track (not cover art) and first audio track if any;
-            // subtitles and data tracks can't go into a HAP .mov.
-            "-map", "0:V:0", "-map", "0:a:0?",
-            // HAP compresses 4×4 pixel blocks: pad other sizes up with transparent black.
-            "-vf", "format=rgba,pad=ceil(iw/4)*4:ceil(ih/4)*4:0:0:color=black@0",
-            "-c:v", "hap", "-format", format.rawValue, "-chunks", "12",
-            "-c:a", "pcm_s16le", "-ac", "2", "-ar", "48000",
-            "-y", "file:" + destination.path,
-        ]
-    }
-
-    private static func locateFFmpeg() -> URL? {
-        var candidates: [URL] = []
-        if let override = ProcessInfo.processInfo.environment["HAP_CONVERTER_FFMPEG"] {
-            candidates.append(URL(fileURLWithPath: override))
-        }
-        if let bundled = Bundle.main.url(forAuxiliaryExecutable: "ffmpeg") {
-            candidates.append(bundled)
-        }
-        candidates.append(URL(fileURLWithPath: "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg"))
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
-    }
-
-    static func summarizeError(_ log: String) -> String {
-        let known = [
-            ("matches no streams", "No video track in this file."),
-            ("Invalid data found when processing input", "Not a video file ffmpeg can read."),
-            ("No such file or directory", "File not found."),
-            ("Operation not permitted", "macOS blocked access to this file."),
-            ("Permission denied", "No permission to read or write this file."),
-            ("No space left on device", "The disk is full."),
-        ]
-        for (needle, message) in known where log.contains(needle) { return message }
-        let lines = log.split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        return lines.last ?? "ffmpeg stopped with an error."
-    }
-
     // MARK: - Files
 
-    private nonisolated static let videoExtensions: Set<String> = [
-        "mov", "mp4", "m4v", "mkv", "webm", "avi", "mxf", "mpg", "mpeg", "m2v", "ts", "mts",
-        "m2ts", "wmv", "flv", "ogv", "3gp", "dv", "gif", "vob", "y4m",
-    ]
-
-    /// Folders are searched recursively for video files; files are taken as-is.
-    private nonisolated static func expand(_ urls: [URL]) -> [URL] {
-        var result: [URL] = []
-        for url in urls {
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { continue }
-            guard isDirectory.boolValue else { result.append(url); continue }
-            let keys: [URLResourceKey] = [.isRegularFileKey, .contentTypeKey]
-            let enumerator = FileManager.default.enumerator(
-                at: url, includingPropertiesForKeys: keys,
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]
-            )
-            let files = (enumerator?.allObjects as? [URL] ?? []).filter(Self.isVideo)
-            result += files.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
-        }
-        return result
-    }
-
-    private nonisolated static func isVideo(_ url: URL) -> Bool {
-        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentTypeKey]),
-              values.isRegularFile == true else { return false }
-        if videoExtensions.contains(url.pathExtension.lowercased()) { return true }
-        guard let type = values.contentType else { return false }
-        return type.conforms(to: .movie) || type.conforms(to: .video)
-    }
-
     private func uniqueOutputURL(for source: URL, format: HapFormat) -> URL {
-        let base = source.deletingPathExtension().lastPathComponent + format.fileSuffix
-        var candidate = outputFolder.appendingPathComponent(base + ".mov")
-        var n = 2
-        while FileManager.default.fileExists(atPath: candidate.path)
-            || reservedOutputs.contains(candidate.path) {
-            candidate = outputFolder.appendingPathComponent("\(base) \(n).mov")
-            n += 1
-        }
-        return candidate
+        HapOutput.uniqueURL(for: source, format: format, in: outputFolder, reserved: reservedOutputs)
     }
 }

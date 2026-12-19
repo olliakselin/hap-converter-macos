@@ -18,6 +18,7 @@
 - **All four HAP formats**: Hap, Hap Alpha, Hap Q and Hap Q Alpha, in QuickTime `.mov`
 - **Batch conversion** of files and whole folders: drop them on the window or the Dock icon
 - **Parallel jobs**, up to one per CPU core, with progress for each file
+- **Command-line tool** (`hapconvert`) for scripts and batch jobs
 - **Self-contained**: a minimal FFmpeg build ships inside the app
 - **Non-destructive**: existing files are never overwritten, and stopped or failed jobs leave no partial files behind
 - **Handles awkward sources**: frames are padded to the multiple-of-4 size HAP requires, and subtitle and data tracks are skipped
@@ -47,6 +48,29 @@ Converted files are named `<name>_HAP.mov`, `_HAPA.mov`, `_HAPQ.mov` or `_HAPQA.
 and saved to `~/Movies/HAP Converter`, or to a folder you choose. If a file fails, right-click
 it and choose **Show ffmpeg Log…** to see why.
 
+### Command line
+
+The app includes a command-line tool, `hapconvert`, for scripts and headless use. Link it
+into your `PATH` (the app's own ffmpeg is found through the link):
+
+```bash
+ln -s "/Applications/HAP Converter.app/Contents/MacOS/hapconvert" /usr/local/bin/hapconvert
+```
+
+It's also on the [Releases](../../releases/latest) page as `hapconvert-<version>-macos-arm64.tar.gz`,
+with ffmpeg beside it. Unpack it anywhere and keep the two files together.
+
+```bash
+hapconvert clip.mov                       # clip_HAP.mov, next to the source
+hapconvert -q hapq -a -o out/ footage/    # Hap Q Alpha, every video in a folder, into out/
+hapconvert --help
+```
+
+Options are `-q hap|hapq`, `-a` for alpha, `-o DIR` for the output folder, `-j N` for files
+at once (default 4) and `--ffmpeg PATH`. Files are named and protected from overwriting as
+in the app. Progress goes to stderr, Ctrl-C removes unfinished files, and the exit status
+is 0 if everything converted, 1 if any file failed and 2 for bad arguments.
+
 ### Formats
 
 | Format | Texture compression | Alpha | Typical file size |
@@ -71,7 +95,7 @@ Requires Xcode 15 or later, or the Command Line Tools. Homebrew isn't needed.
 ./scripts/build_app.sh
 ```
 
-The disk image is written to `dist/` and the app to `build/app.noindex/`, a folder
+The disk image and the command-line archive are written to `dist/` and the app to `build/app.noindex/`, a folder
 Spotlight skips, so searching for the app only finds the installed copy.
 
 The first build downloads the FFmpeg and Snappy sources, checks them against known
@@ -98,6 +122,8 @@ SIGN_ID="Developer ID Application: Name (TEAMID)" NOTARY_PROFILE=hap-converter V
 | Path | Contents |
 |---|---|
 | `Sources/HapConverter/` | The SwiftUI app |
+| `Sources/hapconvert/` | The command-line tool |
+| `Sources/HapCore/` | Code shared by both: formats, ffmpeg arguments and process handling |
 | `scripts/build_ffmpeg.sh` | Builds a minimal static FFmpeg with only the HAP and PCM encoders |
 | `patches/` | Changes applied to FFmpeg before building (Hap Q Alpha encoding) |
 | `scripts/build_app.sh` | Builds, bundles, signs and packages the app |

@@ -3,9 +3,9 @@ import Foundation
 /// One ffmpeg process. Reports progress (0…1, or nil when the length is
 /// unknown) and, once the process and both pipes are finished, its exit
 /// status and the tail of its log. Callbacks arrive on the main actor.
-final class FFmpegRun {
-    var onProgress: (@MainActor (Double?) -> Void)?
-    var onExit: (@MainActor (_ status: Int32, _ log: String) -> Void)?
+public final class FFmpegRun {
+    public var onProgress: (@MainActor (Double?) -> Void)?
+    public var onExit: (@MainActor (_ status: Int32, _ log: String) -> Void)?
 
     private let process = Process()
     private let stdoutPipe = Pipe()
@@ -20,7 +20,7 @@ final class FFmpegRun {
 
     private static let maxLog = 64 * 1024
 
-    init(executable: URL, arguments: [String]) {
+    public init(executable: URL, arguments: [String]) {
         process.executableURL = executable
         process.arguments = arguments
         process.standardInput = FileHandle.nullDevice
@@ -28,7 +28,7 @@ final class FFmpegRun {
         process.standardError = stderrPipe
     }
 
-    func start() throws {
+    public func start() throws {
         stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             self?.received(handle.availableData, from: handle, isStdout: true)
         }
@@ -44,7 +44,7 @@ final class FFmpegRun {
     }
 
     /// Asks ffmpeg to stop (SIGTERM); `onExit` still fires afterwards.
-    func cancel() {
+    public func cancel() {
         if process.isRunning { process.terminate() }
     }
 
